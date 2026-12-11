@@ -41,6 +41,10 @@ import (
 
 // Config are the configuration options for the Interpreter
 type Config struct {
+	// OsakaFrameExecutor replaces the interpreter for explicitly supported
+	// Osaka bytecode that requires no state, tracing, or host callbacks.
+	OsakaFrameExecutor func(code, input []byte, gas uint64) (output []byte, gasLeft uint64, err error) `json:"-" toml:"-"`
+
 	Tracer        *tracing.Hooks
 	NoRecursion   bool // Disables call, callcode, delegate call and create
 	NoBaseFee     bool // Skips the EIP-1559 and EIP-4844 fee cap checks (needed for 0 price calls)
@@ -480,6 +484,20 @@ func (evm *EVM) Run(contract Contract, gas mdgas.MdGas, input []byte, readOnly b
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
+	if execute := evm.config.OsakaFrameExecutor; execute != nil {
+		if !evm.chainRules.IsOsaka || evm.chainRules.IsAmsterdam || evm.chainConfig.IsBogota(evm.Context.Time) ||
+			evm.Context.L2Version != 0 ||
+			len(evm.chainRules.DisabledEIPs) != 0 || len(evm.config.ExtraEips) != 0 ||
+			tracer != nil || trace || dbg.TraceDynamicGas || gas.State != 0 {
+			return nil, gas, mdgas.MdGasUsage{}, fmt.Errorf("external Osaka frame executor requires untraced, unmodified Osaka rules")
+		}
+		evm.returnData = nil
+		output, remaining, err := execute(contract.Code, input, gas.Execution)
+		if remaining > gas.Execution {
+			return nil, gas, mdgas.MdGasUsage{}, fmt.Errorf("external Osaka frame returned invalid gas: %d (budget %d)", remaining, gas.Execution)
+		}
+		return output, mdgas.MdGas{Execution: remaining}, mdgas.MdGasUsage{}, err
+	}
 	if debug || trace || dbg.TraceDynamicGas {
 		return evm.runTraced(contract, gas, input, readOnly, debug, trace)
 	}
